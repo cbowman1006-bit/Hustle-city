@@ -155,6 +155,7 @@
     fam = f.data; members = m.data; chores = c.data; jobs = j.data; rewards = r.data; reds = x.data; grades = g.data; notes = n.data;
     me = members.find((q) => q.id === uid) || me;
     render();
+    retryStuckChecks();
   }
   const reload = () => { clearTimeout(loadTimer); loadTimer = setTimeout(load, 250); };
 
@@ -290,6 +291,7 @@
     if (c.owner_id && c.owner_id !== me.id) tags.push(esc(memberName(c.owner_id)));
     if (!c.owner_id) tags.push("Anyone");
     if (pend) tags.push("Waiting for a parent");
+    if (jobs.some((j) => j.chore_id === c.id && j.status === "checking")) tags.push("AI checking");
     if (mode === "family" && c.stealable && fam.steal_enabled && due(c)) tags.push(`Up for grabs in ${untilText(c.steal_open_at)}`);
     return `<div class="job"><span class="dot" style="background:${p.col}"></span>
       <div class="info"><div class="nm">${esc(c.name)}${tags.map((t) => `<span class="tag">${t}</span>`).join("")}</div>
@@ -369,6 +371,7 @@
           : `<a class="ghost mini" style="display:inline-flex;align-items:center;padding:0 12px;border:1px solid var(--line);border-radius:12px;min-height:40px;text-decoration:none" href="${esc(vid ? c.video_url : starterVideo(c))}" target="_blank" rel="noopener">▶ How-to video${vid ? "" : " (starter)"}</a>`}
         <button class="ghost mini" id="gps">Show on map</button>
       </div>
+      ${st && st.ai_tries && st.note ? `<p class="warn" style="margin-top:10px">AI: ${esc(st.note)} Take a new after photo.</p>` : ""}
       <div id="vidBox"></div>
       <div class="steps">
         <div class="shot" id="shotB">${st ? "Loading…" : "1. Take a BEFORE photo of the mess"}</div>
@@ -441,12 +444,34 @@
         const path = await upload("proofs", `${fam.id}/${me.id}/${crypto.randomUUID()}.jpg`, after.blob, "image/jpeg");
         const { data, error } = await sb.rpc("finish_job", { p_job: st.id, p_after: path });
         if (error) throw error;
+        let status = data.status, reason = "";
+        if (status === "checking") {
+          sheetMsg("The AI is checking your photos…");
+          const r = await aiCheck(st.id);
+          status = r.status; reason = r.reason || "";
+        }
+        if (status === "retry") { await load(); openJob(c.id); sheetMsg(`Not yet: ${reason} Take a new after photo.`, true); return; }
         closeSheet();
-        if (data.status === "pending") { toast("Turned in! A parent will check your photos."); }
+        if (status === "pending") toast(reason ? `A parent will check this one. AI: ${reason}` : "Turned in! A parent will check your photos.");
+        else if (status === "checking") toast("Turned in! The check is still running.");
         else banner(`+${money(data.pay)} · ${c.name}`);
         load();
       } catch (err) { sheetMsg(errText(err), true); btn.disabled = false; }
     });
+  }
+
+  async function aiCheck(jobId) {
+    const { data, error } = await sb.functions.invoke("ai-check", { body: { job_id: jobId } });
+    if (error || !data || data.error) return { status: "checking" };
+    return data;
+  }
+  const retried = new Set();
+  function retryStuckChecks() {
+    for (const j of jobs) {
+      if (j.status !== "checking" || j.user_id !== me.id || retried.has(j.id)) continue;
+      if (Date.now() - new Date(j.after_at) < 60000) continue;
+      retried.add(j.id); aiCheck(j.id).then(reload);
+    }
   }
 
   let bannerTimer = 0;
@@ -620,6 +645,7 @@
           <div class="row"><b class="grow">${esc(memberName(j.user_id))}: ${esc(j.chore_name)}${j.stolen ? ' <span class="tag heist">Stolen job</span>' : ""}</b><span class="gold">${money(j.pay)}</span></div>
           <div class="appr"><img alt="Before photo" data-src="${esc(j.before_path)}"><img alt="After photo" data-src="${esc(j.after_path)}"></div>
           <p class="fine">Before ${clock(j.before_at)} · after ${clock(j.after_at)} (${Math.round((new Date(j.after_at) - new Date(j.before_at)) / 60000)} min)</p>
+          ${j.ai && j.note ? `<p class="fine">AI: ${esc(j.note)}</p>` : ""}
           <div class="row" style="margin-top:6px"><button class="ok grow" data-job="${j.id}" data-ok="1">Approve</button><button class="no grow" data-job="${j.id}" data-ok="0">Send back</button></div></div>`).join("")}
         ${pg.map((g) => `<div class="mem" style="display:block">
           <div class="row"><b class="grow">${esc(memberName(g.user_id))}: ${esc(g.grade)} in ${esc(g.subject)}</b><span class="gold">${money(g.bonus)}</span></div>
@@ -654,6 +680,13 @@
     }
     if (par && !isFam) {
       tools += `<div class="card row"><div class="grow"><b>Family plan</b><div class="fine">Add parents and kids, approve jobs, steal chores, upload your own how-to videos. Free during beta.</div></div><button class="go mini" id="toFamily">Switch</button></div>`;
+    }
+    if (par) {
+      const used = fam.ai_period && fam.ai_period.slice(0, 7) === new Date().toISOString().slice(0, 7) ? fam.ai_used : 0;
+      tools += `<div class="card row"><div class="grow"><b>AI photo check</b><div class="fine">${fam.ai_addon
+        ? `On. The AI checks every turned-in job: done gets paid, not done goes back with a tip, unsure comes to a parent. ${used} of ${fam.ai_limit} checks used this month.`
+        : "Let AI look at the before and after photos so you don't have to. Free during beta."}</div></div>
+        <button class="${fam.ai_addon ? "ghost" : "go"} mini" id="aiToggle">${fam.ai_addon ? "Turn off" : "Turn on"}</button></div>`;
     }
     $("#famTools").innerHTML = tools;
 
@@ -718,6 +751,11 @@
       try { await navigator.clipboard.writeText(fam.invite_code); toast("Code copied"); } catch (err) { toast("Code: " + fam.invite_code); }
     }
     if (b.id === "newCode") { const { error } = await sb.rpc("new_invite_code"); if (error) toast(errText(error), true); else load(); }
+    if (b.id === "aiToggle") {
+      b.disabled = true;
+      const { error } = await sb.rpc("set_ai_addon", { p_on: !fam.ai_addon });
+      if (error) { toast(errText(error), true); b.disabled = false; } else { toast(fam.ai_addon ? "AI photo check is off" : "AI photo check is on"); load(); }
+    }
     if (b.id === "toFamily") { const { error } = await sb.rpc("set_plan", { p_plan: "family" }); if (error) toast(errText(error), true); else { toast("You're on the Family plan"); load(); } }
     if (b.id === "checkVids") {
       b.disabled = true; b.textContent = "Checking…";
